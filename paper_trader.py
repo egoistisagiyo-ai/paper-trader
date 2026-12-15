@@ -1,5 +1,5 @@
 """Paper trader for Version 4.0 Trend-Pullback. No orders are ever placed; public data only."""
-import json, math, os, time, urllib.parse, urllib.request
+import csv, json, math, os, time, urllib.parse, urllib.request
 from datetime import datetime, timedelta, timezone
 
 SYMS = ["BTCUSDT", "SOLUSDT"]
@@ -11,6 +11,7 @@ SRC = ["https://fapi.binance.com/fapi/v1/klines", "https://data-api.binance.visi
 FUND_URL = "https://fapi.binance.com/fapi/v1/fundingRate"
 MIN_NOTIONAL = {"BTCUSDT": 100.0, "SOLUSDT": 5.0}  # exchange minimum order value; check current specs
 STEP = {"BTCUSDT": 0.001, "SOLUSDT": 0.1}  # order size step; check current specs
+SENT = {}
 IV = {"5m": 300000, "15m": 900000, "1h": 3600000}
 
 
@@ -38,6 +39,20 @@ def funding(sym):
         return None
 
 
+def sentiment():
+    """Crypto Fear & Greed Index (daily). Logged for analysis only; it never changes a trade."""
+    try:
+        req = urllib.request.Request("https://api.alternative.me/fng/?limit=1", headers={"User-Agent": "paper/1"})
+        d = json.loads(urllib.request.urlopen(req, timeout=20).read())["data"][0]
+        return {"fng": int(d["value"]), "fng_label": d["value_classification"]}
+    except Exception:
+        return None
+
+
+def skip(a, sym, r, t, s, ctx, why):
+    a.setdefault("skips", []).append({"sym": sym, "arm": r, "t": t, "side": "L" if s > 0 else "S", "why": why, "ctx": ctx})
+
+
 def ema(v, n):
     if len(v) < n:
         return None
@@ -63,14 +78,15 @@ def signal(c5, c15, c1, i):
     vw = sum((x[2] + x[3] + x[4]) / 3 * x[5] for x in d) / max(sum(x[5] for x in d), 1e-9)
     c, p, w = c5[i], c5[i - 1], c5[i - 12 : i + 1]
     atr = sum(max(c5[j][2] - c5[j][3], abs(c5[j][2] - c5[j - 1][4]), abs(c5[j][3] - c5[j - 1][4])) for j in range(i - 13, i + 1)) / 14
+    ctx = {"e20": round(e20, 2), "e50": round(e50, 2), "e15": round(e15, 2), "vwap": round(vw, 2), "atr": round(atr, 4)}
     if e20 > e50 and c[4] > vw:  # long only
         sw = max(x[2] for x in c5[i - 6 : i])
         if min(x[3] for x in w) <= max(vw, e15) * 1.001 and c[4] > sw and p[4] <= sw:
-            return (1, min(x[3] for x in w) - 0.25 * atr)
+            return (1, min(x[3] for x in w) - 0.25 * atr, ctx)
     if e20 < e50 and c[4] < vw:  # short only
         sw = min(x[3] for x in c5[i - 6 : i])
         if max(x[2] for x in w) >= min(vw, e15) * 0.999 and c[4] < sw and p[4] >= sw:
-            return (-1, max(x[2] for x in w) + 0.25 * atr)
+            return (-1, max(x[2] for x in w) + 0.25 * atr, ctx)
     return None
 
 
@@ -83,12 +99,17 @@ def step(a, sym, r, c, sig, fund):
         s = p["s"]
         ent = c[1] * (1 + SLIP * s)
         rk = abs(ent - p["stop"])
-        if rk / ent >= MIN_STOP:
+        ts, cx = p.get("ts", c[0]), p.get("ctx", {})
+        if rk / ent < MIN_STOP:
+            skip(a, sym, r, ts, s, cx, "tight_stop")
+        else:
             q = min(a["eq"] * RISK / rk, a["eq"] * MAXLEV / ent)
             q = math.floor(q / STEP[sym] + 1e-9) * STEP[sym]
             if q * ent >= MIN_NOTIONAL[sym]:
-                a["open"] = {"s": s, "ent": ent, "stop": p["stop"], "tgt": ent + s * rk * r, "q": q, "rk": q * rk, "t0": c[0], "k": 0}
+                a["open"] = {"s": s, "ent": ent, "stop": p["stop"], "tgt": ent + s * rk * r, "q": q, "rk": q * rk, "t0": c[0], "k": 0, "ts": ts, "ctx": cx, "stopd": round(rk / ent * 100, 3)}
                 a["n"] += 1
+            else:
+                skip(a, sym, r, ts, s, cx, "below_min_size")
     o = a["open"]
     if o:
         o["k"] += 1
@@ -102,16 +123,40 @@ def step(a, sym, r, c, sig, fund):
         if ex:
             px = ex[0] * (1 - SLIP * s)
             fr = sum(v for t, v in fund.items() if o["t0"] < t <= c[0] + 300000)  # longs pay positive funding
-            pnl = (px - o["ent"]) * s * o["q"] - FEE * o["q"] * (o["ent"] + px) - s * fr * o["q"] * o["ent"]
+            fee, fnd = FEE * o["q"] * (o["ent"] + px), s * fr * o["q"] * o["ent"]
+            pnl = (px - o["ent"]) * s * o["q"] - fee - fnd
             a["eq"] += pnl
-            a["log"].append({"sym": sym, "arm": r, "side": "L" if s > 0 else "S", "t0": o["t0"], "t1": c[0], "ent": round(o["ent"], 4), "px": round(px, 4), "r": round(pnl / o["rk"], 3), "why": ex[1]})
-            a["log"] = a["log"][-500:]
+            a["log"].append({"sym": sym, "arm": r, "side": "L" if s > 0 else "S", "ts": o.get("ts"), "t0": o["t0"], "t1": c[0] + 300000, "ent": round(o["ent"], 4), "stop": round(o["stop"], 4), "tgt": round(o["tgt"], 4), "px": round(px, 4), "q": o["q"], "notional": round(o["q"] * o["ent"], 2), "risk": round(o["rk"], 2), "pnl": round(pnl, 4), "fee": round(fee, 4), "fund": round(fnd, 4), "r": round(pnl / o["rk"], 3), "why": ex[1], "eq": round(a["eq"], 2), "held_min": o["k"] * 5, "stopd": o.get("stopd"), "ctx": o.get("ctx", {})})
             a["open"] = None
-    if sig and not a["open"] and a["n"] < MAX_DAY:
-        a["pending"] = {"s": sig[0], "stop": sig[1]}
+    if sig:
+        if a["open"] or a["n"] >= MAX_DAY:
+            skip(a, sym, r, c[0] + 300000, sig[0], sig[2], "in_trade" if a["open"] else "daily_cap")
+        else:
+            a["pending"] = {"s": sig[0], "stop": sig[1], "ctx": sig[2], "ts": c[0] + 300000}
 
 
-def page(st):
+def write_csv(st):
+    pht = lambda ms: datetime.fromtimestamp(ms / 1000, timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M") if ms else ""
+    for name, key, tcols in (("trades.csv", "log", ("ts", "t0", "t1")), ("signals.csv", "skips", ("t",))):
+        rows = []
+        for a in st["acc"].values():
+            for x in a.get(key, []):
+                d = {k: v for k, v in x.items() if k != "ctx"}
+                d.update(x.get("ctx", {}))
+                for tc in tcols:
+                    d[tc + "_pht"] = pht(d.get(tc))
+                rows.append(d)
+        rows.sort(key=lambda d: d.get("t1", d.get("t", 0)))
+        cols = []
+        for d in rows:
+            cols += [k for k in d if k not in cols]
+        with open(name, "w", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=cols or ["empty"], extrasaction="ignore")
+            w.writeheader()
+            w.writerows(rows)
+
+
+def page(st, full=False):
     now = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M PHT")
     cards, allt = "", []
     fo = st.get("fund_ok", {})
@@ -133,14 +178,28 @@ def page(st):
         f"<tr><td>{datetime.fromtimestamp(x['t1'] / 1000, timezone(timedelta(hours=8))).strftime('%m-%d %H:%M')}</td><td>{x['sym'][:3]} {x['side']}</td><td>{x['arm']}R</td><td>{x['r']:+.2f}R</td><td>{x['why']}</td></tr>"
         for x in sorted(allt, key=lambda x: -x["t1"])[:20]
     )
+    pt = lambda ms: datetime.fromtimestamp(ms / 1000, timezone(timedelta(hours=8))).strftime("%m-%d %H:%M")
+    if full:
+        fr_ = "".join(
+            f"<tr><td>{pt(x['t1'])}</td><td>{x['sym'][:3]} {x['side']} {x['arm']}R</td><td>{x['ent']}→{x['px']}</td><td>{x['r']:+.2f}R</td><td>{x.get('pnl', 0):+.2f}</td><td>{x.get('fee', 0):.3f}/{x.get('fund', 0):+.3f}</td><td>{x['why']}</td><td>{x.get('ctx', {}).get('fng', '-')}</td></tr>"
+            for x in sorted(allt, key=lambda x: -x["t1"])
+        )
+        sk = sorted([x for a in st["acc"].values() for x in a.get("skips", [])], key=lambda x: -x["t"])[:150]
+        sr = "".join(f"<tr><td>{pt(x['t'])}</td><td>{x['sym'][:3]} {x['side']} {x['arm']}R</td><td>{x['why']}</td></tr>" for x in sk)
+        tbl = f"<h4>All {len(allt)} closed trades</h4><div style='overflow-x:auto'><table style='min-width:560px'><tr><td>Exit</td><td>Trade</td><td>Entry→exit</td><td>R</td><td>$</td><td>Fee/fund</td><td>Why</td><td>F&amp;G</td></tr>{fr_ or '<tr><td>None yet</td></tr>'}</table></div><h4>Skipped signals (latest 150)</h4><table>{sr or '<tr><td>None yet</td></tr>'}</table><p><small>Full details: trades.csv and signals.csv in the repo.</small></p>"
+    else:
+        tbl = f"<h4>Last 20 closed trades</h4><table>{rows or '<tr><td>No closed trades yet</td></tr>'}</table>"
     return f"""<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><meta http-equiv=refresh content=300><title>Paper trader</title>
 <style>body{{font:15px system-ui;margin:12px;background:#fff;color:#111}}.c{{border:1px solid #8884;border-radius:10px;padding:10px;margin:8px 0}}small{{float:right;opacity:.7}}p{{margin:6px 0}}svg{{width:100%;height:40px}}table{{width:100%;border-collapse:collapse;font-size:13px}}td{{padding:4px;border-bottom:1px solid #8883}}@media(prefers-color-scheme:dark){{body{{background:#111;color:#eee}}}}</style></head><body>
-<h3>Paper trader v4.0</h3><small>Updated {now} · data: {st.get('src', '-').split('/')[2]}</small>{cards}<h4>Last 20 closed trades</h4><table>{rows or '<tr><td>No closed trades yet</td></tr>'}</table>
-<p><small>Simulation only. $100 virtual per account, fees 0.05% + slippage 0.02% per side, order size limits applied, {fund_note}.</small></p></body></html>"""
+<h3>Paper trader v4.0</h3><p><a href=index.html>Dashboard</a> · <a href=all.html>All trades &amp; skipped signals</a></p><small>Updated {now} · data: {st.get('src', '-').split('/')[2]}</small>{'' if full else cards}{tbl}
+<p><small>Simulation only. $100 virtual per account, fees 0.05% + slippage 0.02% per side, order size limits applied, {fund_note}. Fear &amp; Greed is logged only, not used for trading.</small></p></body></html>"""
 
 
 def main():
     st = json.load(open("state.json")) if os.path.exists("state.json") else {"last": {}, "acc": {}}
+    SENT.update(st.get("sent", {}))
+    SENT.update(sentiment() or {})
+    st["sent"] = dict(SENT)
     for sym in SYMS:
         for r in ARMS:
             st["acc"].setdefault(f"{sym}|{r}", {"eq": START_EQ, "day": 0, "n": 0, "open": None, "pending": None, "log": []})
@@ -160,11 +219,16 @@ def main():
             for i, c in enumerate(c5):
                 if c[0] > last:
                     sig = signal(c5, c15, c1, i)
+                    if sig:
+                        rs = [v for t, v in sorted(fdi.items()) if t <= c[0]]
+                        sig[2].update({"fng": SENT.get("fng"), "fng_label": SENT.get("fng_label"), "fr": rs[-1] if rs else None})
                     for r in ARMS:
                         step(st["acc"][f"{sym}|{r}"], sym, r, c, sig, fdi)
         st["last"][sym] = c5[-1][0]
     json.dump(st, open("state.json", "w"))
     open("index.html", "w").write(page(st))
+    open("all.html", "w").write(page(st, True))
+    write_csv(st)
 
 
 if __name__ == "__main__":
