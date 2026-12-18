@@ -12,6 +12,12 @@ FUND_URL = "https://fapi.binance.com/fapi/v1/fundingRate"
 MIN_NOTIONAL = {"BTCUSDT": 100.0, "SOLUSDT": 5.0}  # exchange minimum order value; check current specs
 STEP = {"BTCUSDT": 0.001, "SOLUSDT": 0.1}  # order size step; check current specs
 SENT = {}
+VARIANTS = [  # same signals, different account sizes / rules; each variant keeps its own accounts
+    {"name": "v4.0", "sfx": "", "sweep": False, "eq": {"BTCUSDT": 100.0, "SOLUSDT": 100.0}},
+    {"name": "v4.0·$500", "sfx": "|b500", "sweep": False, "eq": {"BTCUSDT": 500.0}},
+    {"name": "v4.1", "sfx": "|v41", "sweep": True, "eq": {"BTCUSDT": 500.0, "SOLUSDT": 100.0}},
+]
+HEAD = {"v4.0": "v4.0 · $100 accounts", "v4.0·$500": "v4.0 · BTC at $500", "v4.1": "v4.1 · sweep required (BTC $500, SOL $100)"}
 IV = {"5m": 300000, "15m": 900000, "1h": 3600000}
 
 
@@ -50,7 +56,19 @@ def sentiment():
 
 
 def skip(a, sym, r, t, s, ctx, why):
-    a.setdefault("skips", []).append({"sym": sym, "arm": r, "t": t, "side": "L" if s > 0 else "S", "why": why, "ctx": ctx})
+    a.setdefault("skips", []).append({"sym": sym, "v": a.get("v", "v4.0"), "arm": r, "t": t, "side": "L" if s > 0 else "S", "why": why, "ctx": ctx})
+
+
+def swept(c15, w, c, side):
+    """Liquidity sweep: the pullback window broke the prior 4h swing extreme, and price is back inside it."""
+    prior = [x for x in c15 if x[0] + 900000 <= w[0][0]][-16:]
+    if len(prior) < 8:
+        return False
+    if side > 0:
+        lvl = min(x[3] for x in prior)
+        return min(x[3] for x in w) < lvl < c[4]
+    lvl = max(x[2] for x in prior)
+    return max(x[2] for x in w) > lvl > c[4]
 
 
 def ema(v, n):
@@ -82,11 +100,11 @@ def signal(c5, c15, c1, i):
     if e20 > e50 and c[4] > vw:  # long only
         sw = max(x[2] for x in c5[i - 6 : i])
         if min(x[3] for x in w) <= max(vw, e15) * 1.001 and c[4] > sw and p[4] <= sw:
-            return (1, min(x[3] for x in w) - 0.25 * atr, ctx)
+            return (1, min(x[3] for x in w) - 0.25 * atr, dict(ctx, sweep=swept(c15, w, c, 1)))
     if e20 < e50 and c[4] < vw:  # short only
         sw = min(x[3] for x in c5[i - 6 : i])
         if max(x[2] for x in w) >= min(vw, e15) * 0.999 and c[4] < sw and p[4] >= sw:
-            return (-1, max(x[2] for x in w) + 0.25 * atr, ctx)
+            return (-1, max(x[2] for x in w) + 0.25 * atr, dict(ctx, sweep=swept(c15, w, c, -1)))
     return None
 
 
@@ -126,7 +144,7 @@ def step(a, sym, r, c, sig, fund):
             fee, fnd = FEE * o["q"] * (o["ent"] + px), s * fr * o["q"] * o["ent"]
             pnl = (px - o["ent"]) * s * o["q"] - fee - fnd
             a["eq"] += pnl
-            a["log"].append({"sym": sym, "arm": r, "side": "L" if s > 0 else "S", "ts": o.get("ts"), "t0": o["t0"], "t1": c[0] + 300000, "ent": round(o["ent"], 4), "stop": round(o["stop"], 4), "tgt": round(o["tgt"], 4), "px": round(px, 4), "q": o["q"], "notional": round(o["q"] * o["ent"], 2), "risk": round(o["rk"], 2), "pnl": round(pnl, 4), "fee": round(fee, 4), "fund": round(fnd, 4), "r": round(pnl / o["rk"], 3), "why": ex[1], "eq": round(a["eq"], 2), "held_min": o["k"] * 5, "stopd": o.get("stopd"), "ctx": o.get("ctx", {})})
+            a["log"].append({"sym": sym, "v": a.get("v", "v4.0"), "arm": r, "side": "L" if s > 0 else "S", "ts": o.get("ts"), "t0": o["t0"], "t1": c[0] + 300000, "ent": round(o["ent"], 4), "stop": round(o["stop"], 4), "tgt": round(o["tgt"], 4), "px": round(px, 4), "q": o["q"], "notional": round(o["q"] * o["ent"], 2), "risk": round(o["rk"], 2), "pnl": round(pnl, 4), "fee": round(fee, 4), "fund": round(fnd, 4), "r": round(pnl / o["rk"], 3), "why": ex[1], "eq": round(a["eq"], 2), "held_min": o["k"] * 5, "stopd": o.get("stopd"), "ctx": o.get("ctx", {})})
             a["open"] = None
     if sig:
         if a["open"] or a["n"] >= MAX_DAY:
@@ -158,10 +176,14 @@ def write_csv(st):
 
 def page(st, full=False):
     now = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M PHT")
-    cards, allt = "", []
+    cards, allt, last_v = "", [], None
     fo = st.get("fund_ok", {})
     fund_note = "funding included" if fo and all(fo.values()) else "funding unavailable from this server"
-    for k, a in sorted(st["acc"].items()):
+    for k, a in sorted(st["acc"].items(), key=lambda kv: (kv[1].get("v", "v4.0"), kv[0])):
+        gv = a.get("v", "v4.0")
+        if gv != last_v:
+            cards += f"<h4>{HEAD.get(gv, gv)}</h4>"
+            last_v = gv
         L = a["log"]
         allt += L
         n, w, nr = len(L), sum(1 for x in L if x["r"] > 0), sum(x["r"] for x in L)
@@ -172,27 +194,27 @@ def page(st, full=False):
         poly = " ".join(f"{i * 100 / max(len(pts) - 1, 1):.1f},{28 - (v - lo) * 26 / span:.1f}" for i, v in enumerate(pts))
         o = a["open"]
         op = f"OPEN {'long' if o['s'] > 0 else 'short'} @ {o['ent']:.2f}" if o else "flat"
-        sym, r = k.split("|")
+        sym, r = k.split("|")[:2]
         cards += f"<div class=c><b>{sym} · {r}R target</b><small>{op}</small><p>${a['eq']:,.2f} · {n} trades · win {100 * w / n if n else 0:.0f}% · net {nr:+.1f}R · avg {nr / n if n else 0:+.2f}R</p><svg viewBox='0 0 100 30' preserveAspectRatio=none><polyline points='{poly}' fill=none stroke=#4a90d9 stroke-width=1.5 vector-effect=non-scaling-stroke /></svg></div>"
     rows = "".join(
-        f"<tr><td>{datetime.fromtimestamp(x['t1'] / 1000, timezone(timedelta(hours=8))).strftime('%m-%d %H:%M')}</td><td>{x['sym'][:3]} {x['side']}</td><td>{x['arm']}R</td><td>{x['r']:+.2f}R</td><td>{x['why']}</td></tr>"
+        f"<tr><td>{datetime.fromtimestamp(x['t1'] / 1000, timezone(timedelta(hours=8))).strftime('%m-%d %H:%M')}</td><td>{x['sym'][:3]} {x['side']} {x.get('v', 'v4.0')}</td><td>{x['arm']}R</td><td>{x['r']:+.2f}R</td><td>{x['why']}</td></tr>"
         for x in sorted(allt, key=lambda x: -x["t1"])[:20]
     )
     pt = lambda ms: datetime.fromtimestamp(ms / 1000, timezone(timedelta(hours=8))).strftime("%m-%d %H:%M")
     if full:
         fr_ = "".join(
-            f"<tr><td>{pt(x['t1'])}</td><td>{x['sym'][:3]} {x['side']} {x['arm']}R</td><td>{x['ent']}→{x['px']}</td><td>{x['r']:+.2f}R</td><td>{x.get('pnl', 0):+.2f}</td><td>{x.get('fee', 0):.3f}/{x.get('fund', 0):+.3f}</td><td>{x['why']}</td><td>{x.get('ctx', {}).get('fng', '-')}</td></tr>"
+            f"<tr><td>{pt(x['t1'])}</td><td>{x['sym'][:3]} {x['side']} {x['arm']}R {x.get('v', 'v4.0')}</td><td>{x['ent']}→{x['px']}</td><td>{x['r']:+.2f}R</td><td>{x.get('pnl', 0):+.2f}</td><td>{x.get('fee', 0):.3f}/{x.get('fund', 0):+.3f}</td><td>{x['why']}</td><td>{x.get('ctx', {}).get('fng', '-')}</td></tr>"
             for x in sorted(allt, key=lambda x: -x["t1"])
         )
         sk = sorted([x for a in st["acc"].values() for x in a.get("skips", [])], key=lambda x: -x["t"])[:150]
-        sr = "".join(f"<tr><td>{pt(x['t'])}</td><td>{x['sym'][:3]} {x['side']} {x['arm']}R</td><td>{x['why']}</td></tr>" for x in sk)
+        sr = "".join(f"<tr><td>{pt(x['t'])}</td><td>{x['sym'][:3]} {x['side']} {x['arm']}R {x.get('v', 'v4.0')}</td><td>{x['why']}</td></tr>" for x in sk)
         tbl = f"<h4>All {len(allt)} closed trades</h4><div style='overflow-x:auto'><table style='min-width:560px'><tr><td>Exit</td><td>Trade</td><td>Entry→exit</td><td>R</td><td>$</td><td>Fee/fund</td><td>Why</td><td>F&amp;G</td></tr>{fr_ or '<tr><td>None yet</td></tr>'}</table></div><h4>Skipped signals (latest 150)</h4><table>{sr or '<tr><td>None yet</td></tr>'}</table><p><small>Full details: trades.csv and signals.csv in the repo.</small></p>"
     else:
         tbl = f"<h4>Last 20 closed trades</h4><table>{rows or '<tr><td>No closed trades yet</td></tr>'}</table>"
     return f"""<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><meta http-equiv=refresh content=300><title>Paper trader</title>
 <style>body{{font:15px system-ui;margin:12px;background:#fff;color:#111}}.c{{border:1px solid #8884;border-radius:10px;padding:10px;margin:8px 0}}small{{float:right;opacity:.7}}p{{margin:6px 0}}svg{{width:100%;height:40px}}table{{width:100%;border-collapse:collapse;font-size:13px}}td{{padding:4px;border-bottom:1px solid #8883}}@media(prefers-color-scheme:dark){{body{{background:#111;color:#eee}}}}</style></head><body>
-<h3>Paper trader v4.0</h3><p><a href=index.html>Dashboard</a> · <a href=all.html>All trades &amp; skipped signals</a></p><small>Updated {now} · data: {st.get('src', '-').split('/')[2]}</small>{'' if full else cards}{tbl}
-<p><small>Simulation only. $100 virtual per account, fees 0.05% + slippage 0.02% per side, order size limits applied, {fund_note}. Fear &amp; Greed is logged only, not used for trading.</small></p></body></html>"""
+<h3>Paper trader · v4.0 vs v4.1</h3><p><a href=index.html>Dashboard</a> · <a href=all.html>All trades &amp; skipped signals</a></p><small>Updated {now} · data: {st.get('src', '-').split('/')[2]}</small>{'' if full else cards}{tbl}
+<p><small>Simulation only. virtual accounts ($100; BTC also $500), fees 0.05% + slippage 0.02% per side, order size limits applied, {fund_note}. Fear &amp; Greed is logged only, not used for trading.</small></p></body></html>"""
 
 
 def main():
@@ -201,8 +223,9 @@ def main():
     SENT.update(sentiment() or {})
     st["sent"] = dict(SENT)
     for sym in SYMS:
-        for r in ARMS:
-            st["acc"].setdefault(f"{sym}|{r}", {"eq": START_EQ, "day": 0, "n": 0, "open": None, "pending": None, "log": []})
+        for v in VARIANTS:
+            for r in ARMS if sym in v["eq"] else []:
+                st["acc"].setdefault(f"{sym}|{r}{v['sfx']}", {"v": v["name"], "eq": v["eq"][sym], "day": 0, "n": 0, "open": None, "pending": None, "log": []})
         c5, st["src"] = kl(sym, "5m", 600)
         c15, _ = kl(sym, "15m", 200)
         c1, _ = kl(sym, "1h", 150)
@@ -222,8 +245,11 @@ def main():
                     if sig:
                         rs = [v for t, v in sorted(fdi.items()) if t <= c[0]]
                         sig[2].update({"fng": SENT.get("fng"), "fng_label": SENT.get("fng_label"), "fr": rs[-1] if rs else None})
-                    for r in ARMS:
-                        step(st["acc"][f"{sym}|{r}"], sym, r, c, sig, fdi)
+                    for v in VARIANTS:
+                        if sym in v["eq"]:
+                            sg = sig if sig and (sig[2]["sweep"] or not v["sweep"]) else None
+                            for r in ARMS:
+                                step(st["acc"][f"{sym}|{r}{v['sfx']}"], sym, r, c, sg, fdi)
         st["last"][sym] = c5[-1][0]
     json.dump(st, open("state.json", "w"))
     open("index.html", "w").write(page(st))
